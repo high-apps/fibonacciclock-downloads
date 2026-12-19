@@ -7,7 +7,7 @@ this repository: it holds only the release files.
 
 | File | For |
 | --- | --- |
-| `Fibonacci-Clock.dmg` | Mac (Apple silicon and Intel), signed and notarized |
+| `Fibonacci-Clock.dmg` | Mac with Apple silicon (M1 and later), signed and notarized |
 | `Fibonacci-Clock.msi` | Windows 10 and 11 (with the Fibonacci Clock screen saver) |
 | `fibonacci-clock_amd64.deb` | Debian and Ubuntu, 64-bit |
 | `SHA256SUMS.txt` | The files' SHA-256 checksums |
