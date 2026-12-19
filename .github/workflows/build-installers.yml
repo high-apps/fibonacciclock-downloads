@@ -17,7 +17,7 @@ on:
   workflow_dispatch:
     inputs:
       ref:
-        description: "Branch, tag or commit of high-apps/FibonacciClock to build"
+        description: "What of high-apps/FibonacciClock to build: main, or a version tag such as v1.0.0 (nothing else, so an unreleased branch can't replace the public installers)"
         required: true
         default: main
       release:
@@ -56,7 +56,22 @@ jobs:
     defaults:
       run:
         shell: bash
+    # The inputs reach the shell as variables, never pasted into a script (a crafted value can't run).
+    env:
+      REF: ${{ inputs.ref }}
+      RELEASE: ${{ inputs.release }}
     steps:
+      - name: Check the inputs
+        run: |
+          if ! [[ "$RELEASE" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::The release must be a version such as v1.0.0."
+            exit 1
+          fi
+          if [ "$REF" != main ] && ! [[ "$REF" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Build main or a version tag such as v1.0.0."
+            exit 1
+          fi
+
       - name: Check out the source (read-only deploy key)
         uses: actions/checkout@v7
         with:
@@ -68,8 +83,8 @@ jobs:
       - name: The release matches the source's version
         run: |
           version="$(grep '^fibonacci.versionName=' gradle.properties | cut -d= -f2 | tr -d '\r')"
-          if [ "v$version" != "${{ inputs.release }}" ]; then
-            echo "::error::The source is version $version, but the release is ${{ inputs.release }}."
+          if [ "v$version" != "$RELEASE" ]; then
+            echo "::error::The source is version $version, but the release is $RELEASE."
             exit 1
           fi
 
@@ -122,12 +137,16 @@ jobs:
           set -euo pipefail
           repo="${{ github.repository }}"
           if ! gh release view "$RELEASE" --repo "$repo" >/dev/null 2>&1; then
-            gh release create "$RELEASE" --repo "$repo" --latest --title "Fibonacci Clock ${RELEASE#v}" \
+            gh release create "$RELEASE" --repo "$repo" --latest=false --title "Fibonacci Clock ${RELEASE#v}" \
               --notes "Fibonacci Clock ${RELEASE#v} for Mac, Windows and Linux. Download from https://highapps.am/fibonacciclock/"
           fi
-          gh release download "$RELEASE" --repo "$repo" --pattern SHA256SUMS.txt --dir old || true
+          assets() { gh release view "$RELEASE" --repo "$repo" --json assets --jq '.assets[].name'; }
+          # A failed download stops here rather than passing for "no file yet" (losing the Mac line).
           touch sums
-          [ -f old/SHA256SUMS.txt ] && cp old/SHA256SUMS.txt sums
+          if assets | grep -qx SHA256SUMS.txt; then
+            gh release download "$RELEASE" --repo "$repo" --pattern SHA256SUMS.txt --dir old
+            cp old/SHA256SUMS.txt sums
+          fi
           for f in out/*; do
             name="$(basename "$f")"
             grep -v "  $name\$" sums > sums.tmp || true
@@ -137,4 +156,11 @@ jobs:
           cp sums SHA256SUMS.txt
           gh release upload "$RELEASE" --repo "$repo" --clobber out/* SHA256SUMS.txt
           echo "Attached: $(ls out | tr '\n' ' ')"
+          # Latest (what the site's buttons download) once the Mac installer is in too.
+          missing="$(printf '%s\n' Fibonacci-Clock.dmg Fibonacci-Clock.msi fibonacci-clock_amd64.deb | grep -vxF -f <(assets) || true)"
+          if [ -z "$missing" ]; then
+            gh release edit "$RELEASE" --repo "$repo" --latest
+          else
+            echo "Not yet the latest release until it has: $(echo $missing)"
+          fi
           cat SHA256SUMS.txt
