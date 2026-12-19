@@ -1,0 +1,140 @@
+# The workflow of the public repo high-apps/fibonacciclock-downloads, kept here with the source: that
+# repo's .github/workflows/build-installers.yml is a copy of this file (edit here, then copy it there).
+#
+# Builds Fibonacci Clock's Windows .msi and Linux .deb, which can't be made on a Mac (jpackage builds
+# only for the system it runs on), and attaches them to a release of this repository under the
+# fixed names highapps.am/fibonacciclock/#download links to. The Mac .dmg is built, signed and
+# notarized on the owner's Mac and published by the source repo's tools/release-desktop.sh.
+#
+# Free: Actions minutes cost nothing on public repositories. Started by hand only, never on a
+# schedule (the owner's rule for market/ CI: market/CLAUDE.md › CI › the one exception). It reads the
+# private source repository through a read-only deploy key (secret SOURCE_DEPLOY_KEY); the source
+# never lands in this repository. Logs and the short-lived build artifacts of a public repository
+# are public, so nothing secret may be printed.
+name: Build Windows and Linux installers
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch, tag or commit of high-apps/FibonacciClock to build"
+        required: true
+        default: main
+      release:
+        description: "Release of this repository to attach the installers to (its version must match the source's fibonacci.versionName, e.g. v1.0.0)"
+        required: true
+        default: v1.0.0
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-installers
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: ${{ matrix.label }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Windows (.msi)
+            os: windows-latest
+            task: packageReleaseMsi
+            dir: msi
+            ext: msi
+            name: Fibonacci-Clock.msi
+          - label: Linux (.deb)
+            os: ubuntu-latest
+            task: packageReleaseDeb
+            dir: deb
+            ext: deb
+            name: fibonacci-clock_amd64.deb
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out the source (read-only deploy key)
+        uses: actions/checkout@v4
+        with:
+          repository: high-apps/FibonacciClock
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+
+      - name: The release matches the source's version
+        run: |
+          version="$(grep '^fibonacci.versionName=' gradle.properties | cut -d= -f2 | tr -d '\r')"
+          if [ "v$version" != "${{ inputs.release }}" ]; then
+            echo "::error::The source is version $version, but the release is ${{ inputs.release }}."
+            exit 1
+          fi
+
+      - name: JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Linux packaging tools
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y fakeroot
+
+      - name: Build ${{ matrix.label }}
+        run: ./gradlew :desktopApp:${{ matrix.task }} --no-configuration-cache --stacktrace
+
+      - name: Give it its fixed name
+        run: |
+          mkdir -p out
+          src="$(ls desktopApp/build/compose/binaries/main-release/${{ matrix.dir }}/*.${{ matrix.ext }} | head -1)"
+          cp "$src" "out/${{ matrix.name }}"
+          ls -l out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: out/${{ matrix.name }}
+          retention-days: 1
+          if-no-files-found: error
+
+  publish:
+    name: Attach to the release
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE: ${{ inputs.release }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+
+      - name: Attach the installers and update SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          repo="${{ github.repository }}"
+          if ! gh release view "$RELEASE" --repo "$repo" >/dev/null 2>&1; then
+            gh release create "$RELEASE" --repo "$repo" --latest --title "Fibonacci Clock ${RELEASE#v}" \
+              --notes "Fibonacci Clock ${RELEASE#v} for Mac, Windows and Linux. Download from https://highapps.am/fibonacciclock/"
+          fi
+          gh release download "$RELEASE" --repo "$repo" --pattern SHA256SUMS.txt --dir old || true
+          touch sums
+          [ -f old/SHA256SUMS.txt ] && cp old/SHA256SUMS.txt sums
+          for f in out/*; do
+            name="$(basename "$f")"
+            grep -v "  $name\$" sums > sums.tmp || true
+            echo "$(sha256sum "$f" | cut -d' ' -f1)  $name" >> sums.tmp
+            sort -k2 sums.tmp > sums
+          done
+          cp sums SHA256SUMS.txt
+          gh release upload "$RELEASE" --repo "$repo" --clobber out/* SHA256SUMS.txt
+          echo "Attached: $(ls out | tr '\n' ' ')"
+          cat SHA256SUMS.txt
